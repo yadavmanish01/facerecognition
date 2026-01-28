@@ -1,0 +1,586 @@
+
+import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:math';
+import 'package:facesdk_plugin/facesdk_plugin.dart';
+import 'package:get/get.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:flutter_exif_rotation/flutter_exif_rotation.dart';
+import 'package:path/path.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:fluttertoast/fluttertoast.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:io' show Platform, File;
+import 'about.dart';
+import 'settings.dart';
+import 'person.dart';
+import 'personview.dart';
+import 'facedetectionview.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return GetMaterialApp(
+        title: 'Face Recognition',
+        theme: ThemeData(
+          // Define the default brightness and colors.
+          useMaterial3: true,
+          brightness: Brightness.dark,
+        ),
+        home: MyHomePage(title: 'Face Recognition'));
+  }
+}
+
+// ignore: must_be_immutable
+class MyHomePage extends StatefulWidget {
+  final String title;
+  var personList = <Person>[];
+
+  MyHomePage({super.key, required this.title});
+
+  @override
+  MyHomePageState createState() => MyHomePageState();
+}
+
+class MyHomePageState extends State<MyHomePage> {
+  String _warningState = "";
+  bool _visibleWarning = false;
+
+  final _facesdkPlugin = FacesdkPlugin();
+
+  @override
+  void initState() {
+    super.initState();
+
+    init();
+  }
+
+  Future<void> init() async {
+    int facepluginState = -1;
+    String warningState = "";
+    bool visibleWarning = false;
+
+    try {
+      if (Platform.isAndroid) {
+        await _facesdkPlugin
+            .setActivation(
+                "PjnUMBHfBhtT/oa8ySF6mwinqAj2oBls4vSsDmsdrpL/xHwPLtq9Dll/4IIe2KIkXQEh81/21yQhK"
+                "AUQOmCvuuNcaZX+DS/EBhinprH+Y+XBzdGz2KWKEZjeDnhoSo8ql1CDDmMiCdRleZ7PbcPv10/dkdI"
+                "mwGLFerErQxL/qKIz+8CQqOryw/7RjpNgkbpufY+Nd635HN3dbG4Z+AKdpsl2hB+hl/16O1IhQiGia"
+                "4V2+1q9PsFfj6HFST+CQD17kXfsXkoQzMsFwQn4BSuyiiPUdHfJ+EFYMoeF96Jhqfe1CH3af41l0wK"
+                "LNqXthBE24m96v06lDFPXkxDOCZCzug==")
+            .then((value) => facepluginState = value ?? -1);
+      } else {
+        await _facesdkPlugin
+            .setActivation(
+                "LvqLS/kUqek3yNzQYaskd7H2oQZeZ/9msTJ16au/DAz0ZcDtnJUqlY6Du5YffkGKZ2oWlCrE8JBJfb"
+                "rVcPvchPnZv6ZDOSZ9R1JCg+KlmyCQ2s6Xre6nhcjoAjvKbVhY3wFpwWOeKuvsCzv6hmKf5YBUMa6I"
+                "yTwcqsoCKbcVq5mJDWbWpQXwKOiFXwhmyXHBruWzI1Jd6i6cNzYRixgqLWi1sS3Kak5EiHhc91TKPd"
+                "LmZkLQQwWxr2OFSS8s3MRhrooAxxRU7XVglU+cg7tpqjvMcUSfbcLE8OYCV8DDIZfbBpEp5y1YN/gg"
+                "OpX04tojhkSIhX9l5MRTiZfMdovaZg==")
+            .then((value) => facepluginState = value ?? -1);
+      }
+
+      if (facepluginState == 0) {
+        await _facesdkPlugin
+            .init()
+            .then((value) => facepluginState = value ?? -1);
+      }
+    } catch (e) {}
+
+    List<Person> personList = await loadAllPersons();
+    await SettingsPageState.initSettings();
+
+    final prefs = await SharedPreferences.getInstance();
+    int? livenessLevel = prefs.getInt("liveness_level");
+
+    try {
+      await _facesdkPlugin
+          .setParam({'check_liveness_level': livenessLevel ?? 0});
+    } catch (e) {}
+
+    // If the widget was removed from the tree while the asynchronous platform
+    // message was in flight, we want to discard the reply rather than calling
+    // setState to update our non-existent appearance.
+    if (!mounted) return;
+
+    if (facepluginState == -1) {
+      warningState = "Invalid license!";
+      visibleWarning = true;
+    } else if (facepluginState == -2) {
+      warningState = "License expired!";
+      visibleWarning = true;
+    } else if (facepluginState == -3) {
+      warningState = "Invalid license!";
+      visibleWarning = true;
+    } else if (facepluginState == -4) {
+      warningState = "No activated!";
+      visibleWarning = true;
+    } else if (facepluginState == -5) {
+      warningState = "Init error!";
+      visibleWarning = true;
+    }
+
+    setState(() {
+      _warningState = warningState;
+      _visibleWarning = visibleWarning;
+      widget.personList = personList;
+    });
+  }
+
+  Future<Database> createDB() async {
+    final database = openDatabase(
+      // Set the path to the database. Note: Using the `join` function from the
+      // `path` package is best practice to ensure the path is correctly
+      // constructed for each platform.
+      join(await getDatabasesPath(), 'person.db'),
+      // When the database is first created, create a table to store dogs.
+      onCreate: (db, version) {
+        // Run the CREATE TABLE statement on the database.
+        return db.execute(
+          'CREATE TABLE person(name text, faceJpg blob, templates blob)',
+        );
+      },
+      // Set the version. This executes the onCreate function and provides a
+      // path to perform database upgrades and downgrades.
+      version: 1,
+    );
+
+    return database;
+  }
+
+  // A method that retrieves all the dogs from the dogs table.
+  Future<List<Person>> loadAllPersons() async {
+    // Get a reference to the database.
+    final db = await createDB();
+
+    // Query the table for all The Dogs.
+    final List<Map<String, dynamic>> maps = await db.query('person');
+
+    // Convert the List<Map<String, dynamic> into a List<Dog>.
+    return List.generate(maps.length, (i) {
+      return Person.fromMap(maps[i]);
+    });
+  }
+
+  Future<void> insertPerson(Person person) async {
+    // Get a reference to the database.
+    final db = await createDB();
+
+    // Insert the Dog into the correct table. You might also specify the
+    // `conflictAlgorithm` to use in case the same dog is inserted twice.
+    //
+    // In this case, replace any previous data.
+    await db.insert(
+      'person',
+      person.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+
+    setState(() {
+      widget.personList.add(person);
+    });
+  }
+
+  Future<void> deleteAllPerson() async {
+    final db = await createDB();
+    await db.delete('person');
+
+    setState(() {
+      widget.personList.clear();
+    });
+
+    Fluttertoast.showToast(
+        msg: "All person deleted!",
+        toastLength: Toast.LENGTH_SHORT,
+        gravity: ToastGravity.BOTTOM,
+        timeInSecForIosWeb: 1,
+        backgroundColor: Colors.red,
+        textColor: Colors.white,
+        fontSize: 16.0);
+  }
+
+  Future<void> deletePerson(index) async {
+    // ignore: invalid_use_of_protected_member
+
+    final db = await createDB();
+    await db.delete('person',
+        where: 'name=?', whereArgs: [widget.personList[index].name]);
+
+    // ignore: invalid_use_of_protected_member
+    setState(() {
+      widget.personList.removeAt(index);
+    });
+
+    Fluttertoast.showToast(
+        msg: "Person removed!",
+        toastLength: Toast.LENGTH_SHORT,
+        gravity: ToastGravity.BOTTOM,
+        timeInSecForIosWeb: 1,
+        backgroundColor: Colors.red,
+        textColor: Colors.white,
+        fontSize: 16.0);
+  }
+
+  Future enrollPerson() async {
+    try {
+      //  Name Dialog (Corrected Get.dialog syntax)
+      final controller = TextEditingController();
+      String? personName = await Get.dialog<String>(
+        AlertDialog(
+          title: const Text("Enter Person Name"),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: "e.g. Manish"),
+          ),
+          actions: [
+            TextButton(onPressed: () => Get.back(), child: const Text("Cancel")),
+            ElevatedButton(
+              onPressed: () {
+                if (controller.text.trim().isNotEmpty) {
+                  Get.back(result: controller.text.trim());
+                }
+              },
+              child: const Text("OK"),
+            ),
+          ],
+        ),
+        barrierDismissible: false,
+      );
+
+      if (personName == null) return;
+
+      //  Permissions
+      final status = await Permission.camera.request();
+      if (!status.isGranted) {
+        Fluttertoast.showToast(msg: "Camera permission required");
+        return;
+      }
+
+      //  Open camera with Constraints
+      // These constraints are vital to prevent the OOM crash on the 'Tick' button
+      final ImagePicker picker = ImagePicker();
+      final XFile? image = await picker.pickImage(
+        source: ImageSource.camera,
+        preferredCameraDevice: CameraDevice.front,
+        maxWidth: 1080,
+        maxHeight: 1080,
+        imageQuality: 80,
+      );
+
+      if (image == null) return;
+      final file = File(image.path);
+      final bytes = await file.length();
+
+      final sizeInKB = bytes / 1024;
+      final sizeInMB = sizeInKB / 1024;
+
+      debugPrint("Image size: ${sizeInKB.toStringAsFixed(2)} KB");
+      debugPrint("Image size: ${sizeInMB.toStringAsFixed(2)} MB");
+
+      Fluttertoast.showToast(
+        msg: "Image size: ${sizeInKB.toStringAsFixed(1)} KB",
+      );
+      //  Process the image
+      await _processAndEnroll(image.path, personName);
+
+    } catch (e) {
+      debugPrint("Enroll error: $e");
+      Fluttertoast.showToast(msg: "Enrollment failed: $e");
+    }
+  }
+
+// Separate function for processing so it can be reused for recovery
+  Future<void> _processAndEnroll(String path, String name) async {
+    try {
+      //  Rotate image (Optional: check if SDK needs this)
+      var rotatedImage = await FlutterExifRotation.rotateImage(path: path);
+
+      //  Face detection
+      final faces = await _facesdkPlugin.extractFaces(rotatedImage.path);
+
+      if (faces == null || faces.isEmpty) {
+        Fluttertoast.showToast(msg: "No face detected!");
+        return;
+      }
+
+      //  Save person
+      for (var face in faces) {
+        Person person = Person(
+          name: name,
+          faceJpg: face['faceJpg'],
+          templates: face['templates'],
+        );
+        insertPerson(person);
+      }
+      Fluttertoast.showToast(msg: "Person $name enrolled!");
+    } catch (e) {
+      debugPrint("Processing error: $e");
+    }
+  }
+  // Future enrollPerson() async {
+  //   try {
+  //     // 1️⃣ Ask user name using GetX dialog
+  //     final controller = TextEditingController();
+  //     String? personName = await Get.dialog<String>(
+  //       AlertDialog(
+  //         title: const Text("Enter Person Name"),
+  //         content: TextField(
+  //           controller: controller,
+  //           autofocus: true,
+  //           decoration: const InputDecoration(
+  //             hintText: "e.g. Manish",
+  //           ),
+  //         ),
+  //         actions: [
+  //           TextButton(
+  //             onPressed: () => Get.back(), // Cancel pressed
+  //             child: const Text("Cancel"),
+  //           ),
+  //           ElevatedButton(
+  //             onPressed: () {
+  //               if (controller.text.trim().isNotEmpty) {
+  //                 Get.back(result: controller.text.trim()); // Return name
+  //               }
+  //             },
+  //             child: const Text("OK"),
+  //           ),
+  //         ],
+  //       ),
+  //       barrierDismissible: false,
+  //     );
+  //
+  //     if (personName == null) return; // Cancel pressed
+  //
+  //     // 2️⃣ Camera permission
+  //     final status = await Permission.camera.request();
+  //     if (!status.isGranted) {
+  //       Fluttertoast.showToast(msg: "Camera permission required");
+  //       return;
+  //     }
+  //
+  //     // 3️⃣ Open camera
+  //     final image = await ImagePicker().pickImage(
+  //       source: ImageSource.gallery,
+  //       preferredCameraDevice: CameraDevice.front,
+  //     );
+  //     if (image == null) return;
+  //
+  //     // 4️⃣ Rotate image
+  //     var rotatedImage = await FlutterExifRotation.rotateImage(path: image.path);
+  //
+  //     // 5️⃣ Face detection
+  //     final faces = await _facesdkPlugin.extractFaces(rotatedImage.path);
+  //
+  //     if (faces.isEmpty) {
+  //       Fluttertoast.showToast(msg: "No face detected!");
+  //       return;
+  //     }
+  //
+  //     // 6️⃣ Save person with name
+  //     for (var face in faces) {
+  //       Person person = Person(
+  //         name: personName, // user entered name
+  //         faceJpg: face['faceJpg'],
+  //         templates: face['templates'],
+  //       );
+  //       insertPerson(person);
+  //     }
+  //
+  //     Fluttertoast.showToast(msg: "Person enrolled!");
+  //   } catch (e) {
+  //     debugPrint("Enroll error: $e");
+  //   }
+  // }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Face Recognition'),
+        toolbarHeight: 70,
+        centerTitle: true,
+      ),
+      body: Container(
+        margin: const EdgeInsets.only(left: 16.0, right: 16.0),
+        child: Column(
+          children: <Widget>[
+            const Card(
+                color: Color.fromARGB(255, 0x49, 0x45, 0x4F),
+                child: ListTile(
+                  leading: Icon(Icons.tips_and_updates),
+                  subtitle: Text(
+                    'Manish Yadav face recognition app with pose estimation and embedding estimation',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                )),
+            const SizedBox(
+              height: 6,
+            ),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  flex: 1,
+                  child: ElevatedButton.icon(
+                      label: const Text('Enroll'),
+                      icon: const Icon(
+                        Icons.person_add,
+                        // color: Colors.white70,
+                      ),
+                      style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.only(top: 10, bottom: 10),
+                          // foregroundColor: Colors.white70,
+                          backgroundColor:
+                              Theme.of(context).colorScheme.primaryContainer,
+                          shape: const RoundedRectangleBorder(
+                            borderRadius:
+                                BorderRadius.all(Radius.circular(12.0)),
+                          )),
+                      onPressed: enrollPerson),
+                ),
+                const SizedBox(width: 20),
+                Expanded(
+                  flex: 1,
+                  child: ElevatedButton.icon(
+                      label: const Text('Identify'),
+                      icon: const Icon(
+                        Icons.person_search,
+                      ),
+                      style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.only(top: 10, bottom: 10),
+                          backgroundColor:
+                              Theme.of(context).colorScheme.primaryContainer,
+                          shape: const RoundedRectangleBorder(
+                            borderRadius:
+                                BorderRadius.all(Radius.circular(12.0)),
+                          )),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) => FaceRecognitionView(
+                                    personList: widget.personList,
+                                  )),
+                        );
+                      }),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  flex: 1,
+                  child: ElevatedButton.icon(
+                      label: const Text('Settings'),
+                      icon: const Icon(
+                        Icons.settings,
+                      ),
+                      style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.only(top: 10, bottom: 10),
+                          backgroundColor:
+                              Theme.of(context).colorScheme.primaryContainer,
+                          shape: const RoundedRectangleBorder(
+                            borderRadius:
+                                BorderRadius.all(Radius.circular(12.0)),
+                          )),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (context) => SettingsPage(
+                                    homePageState: this,
+                                  )),
+                        );
+                      }),
+                ),
+                const SizedBox(width: 20),
+                // Expanded(
+                //   flex: 1,
+                //   child: ElevatedButton.icon(
+                //       label: const Text('About'),
+                //       icon: const Icon(
+                //         Icons.info,
+                //       ),
+                //       style: ElevatedButton.styleFrom(
+                //           padding: const EdgeInsets.only(top: 10, bottom: 10),
+                //           backgroundColor:
+                //               Theme.of(context).colorScheme.primaryContainer,
+                //           shape: const RoundedRectangleBorder(
+                //             borderRadius:
+                //                 BorderRadius.all(Radius.circular(12.0)),
+                //           )),
+                //       onPressed: () {
+                //         Navigator.push(
+                //           context,
+                //           MaterialPageRoute(
+                //               builder: (context) => const AboutPage()),
+                //         );
+                //       }),
+                // ),
+              ],
+            ),
+            const SizedBox(
+              height: 8,
+            ),
+            Expanded(
+                child: Stack(
+              children: [
+                PersonView(
+                  personList: widget.personList,
+                  homePageState: this,
+                ),
+                Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    Visibility(
+                        visible: _visibleWarning,
+                        child: Container(
+                          width: double.infinity,
+                          height: 40,
+                          color: Colors.redAccent,
+                          child: Center(
+                            child: Text(
+                              _warningState,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 20),
+                            ),
+                          ),
+                        ))
+                  ],
+                )
+              ],
+            )),
+            const SizedBox(
+              height: 4,
+            ),
+            // const Row(
+            //   mainAxisAlignment: MainAxisAlignment.center,
+            //   children: [
+            //     Image(
+            //       image: AssetImage('assets/ic_kby.png'),
+            //       width: 48,
+            //     ),
+            //     SizedBox(width: 4),
+            //     // Text('KBY-AI Technology',
+            //     //     style: TextStyle(
+            //     //       fontSize: 18,
+            //     //       color: Color.fromARGB(255, 60, 60, 60),
+            //     //     ))
+            //   ],
+            // ),
+            const SizedBox(height: 4),
+          ],
+        ),
+      ),
+    );
+  }
+}
